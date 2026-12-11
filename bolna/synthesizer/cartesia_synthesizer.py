@@ -136,13 +136,16 @@ class CartesiaSynthesizer(StreamSynthesizer):
     # Payload
     # ------------------------------------------------------------------
 
-    def _generation_config(self):
-        generation_config = {"speed": self.speed}
+    def _generation_config(self, speed=None):
+        active_meta = getattr(self, "meta_info", None)
+        adapted = self._adapt_prosody("cartesia", "", active_meta, model=getattr(self, "model", None))
+        resolved_speed = speed if speed is not None else (adapted.speed if adapted.speed is not None else self.speed)
+        generation_config = {"speed": resolved_speed}
         if self.model in CARTESIA_VOLUME_MODELS:
-            generation_config["volume"] = self.volume
+            generation_config["volume"] = adapted.volume if adapted.volume is not None else self.volume
         return generation_config
 
-    def form_payload(self, text):
+    def form_payload(self, text, speed=None):
         payload = {
             "context_id": self.context_id,
             "model_id": self.model,
@@ -154,7 +157,7 @@ class CartesiaSynthesizer(StreamSynthesizer):
                 if self.use_mulaw
                 else {"container": "raw", "encoding": "pcm_s16le", "sample_rate": int(self.sampling_rate)}
             ),
-            "generation_config": self._generation_config(),
+            "generation_config": self._generation_config(speed=speed),
         }
         # Every message of a context must carry the same fields, the closing empty one included.
         if self.pronunciation_dict_id:

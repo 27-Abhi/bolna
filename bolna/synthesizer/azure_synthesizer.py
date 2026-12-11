@@ -77,19 +77,34 @@ class AzureSynthesizer(BaseSynthesizer):
     # SSML
     # ------------------------------------------------------------------
 
-    def _build_ssml(self, text):
+    def _build_ssml(self, text, speed=None):
+        active_meta = getattr(self, "_active_meta_info", None)
+        prosody = active_meta.get("prosody") if isinstance(active_meta, dict) else None
+        adapted = self._adapt_prosody("azuretts", text, active_meta, model=getattr(self, "model", None))
+        effective_speed = speed if speed is not None else (adapted.speed if prosody else self.speed)
+        pause_before = int((prosody or {}).get("pause_before_ms") or 0)
+        pause_after = int((prosody or {}).get("pause_after_ms") or 0)
+        ssml_style = adapted.ssml_style if prosody else None
+
         body = sax.escape(text)
-        if not any([self.speed]) or self.speed == 1:
+        if pause_before > 0:
+            body = f'<break time="{pause_before}ms"/>{body}'
+        if pause_after > 0:
+            body = f'{body}<break time="{pause_after}ms"/>'
+
+        needs_prosody = effective_speed is not None and effective_speed != 1
+        if not needs_prosody and not ssml_style and pause_before <= 0 and pause_after <= 0:
             return None
-        prosody_attrs = []
-        if self.speed is not None:
-            prosody_attrs.append(f'rate="{self.speed}"')
-        prosody_attr_str = " ".join(prosody_attrs)
+
+        if needs_prosody:
+            body = f'<prosody rate="{effective_speed}">{body}</prosody>'
+        if ssml_style:
+            body = f'<mstts:express-as style="{ssml_style}">{body}</mstts:express-as>'
+
         return (
-            f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" xml:lang="{self.language}">'
-            f'<voice name="{self.voice}">'
-            f"<prosody {prosody_attr_str}>{body}</prosody>"
-            f"</voice></speak>"
+            f'<speak version="1.0" xmlns="http://www.w3.org/2001/10/synthesis" '
+            f'xmlns:mstts="https://www.w3.org/2001/mstts" xml:lang="{self.language}">'
+            f'<voice name="{self.voice}">{body}</voice></speak>'
         )
 
     # ------------------------------------------------------------------

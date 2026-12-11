@@ -15,6 +15,7 @@ lxml>=6.1.0
 numpy==1.26.1
 onnxruntime>=1.16.3
 openai==2.36.0
+paisa-parse>=0.1.1
 plivo==4.61.0
 protobuf>=5.29.6,<6.0.0
 pydantic>=2.9.0

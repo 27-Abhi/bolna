@@ -200,14 +200,19 @@ class OPENAISynthesizer(BaseSynthesizer):
         self._endpoint_checked = True
 
     def _speech_request(self, text, response_format):
-        return {
+        active_meta = getattr(self, "_active_meta_info", None)
+        adapted = self._adapt_prosody("openai", text, active_meta, model=getattr(self, "model", None))
+        req = {
             "model": self.model,
             "voice": self.voice,
             "response_format": response_format,
             "input": text,
-            "speed": self.speed,
+            "speed": adapted.speed if adapted.speed is not None else self.speed,
             "extra_body": self._request_extras(),
         }
+        if adapted.instructions:
+            req["instructions"] = adapted.instructions
+        return req
 
     async def _generate_http(self, text, response_format="mp3"):
         await self._check_endpoint()

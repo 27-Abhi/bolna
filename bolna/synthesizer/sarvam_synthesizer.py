@@ -367,11 +367,13 @@ class SarvamSynthesizer(StreamSynthesizer):
         return await self._generate_http(text)
 
     def _http_payload(self, text):
+        active_meta = getattr(self, "_active_meta_info", None) or getattr(self, "meta_info", None)
+        adapted = self._adapt_prosody("sarvam", text, active_meta, model=getattr(self, "model", None))
         payload = {
             "target_language_code": self.language,
             "text": text,
             "speaker": self.voice_id,
-            "pace": self.pace,
+            "pace": adapted.speed if adapted.speed is not None else self.pace,
             "speech_sample_rate": self.sampling_rate,
             "enable_preprocessing": self.enable_preprocessing,
             "model": self.model,

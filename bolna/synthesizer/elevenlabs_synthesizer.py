@@ -192,11 +192,13 @@ class ElevenlabsBase(StreamSynthesizer):
         return True
 
     def _voice_settings(self):
+        active_meta = getattr(self, "_active_meta_info", None) or getattr(self, "meta_info", None)
+        adapted = self._adapt_prosody("elevenlabs", "", active_meta, model=getattr(self, "model", None))
         return {
-            "stability": self.temperature,
+            "stability": adapted.stability if adapted.stability is not None else self.temperature,
             "similarity_boost": self.similarity_boost,
-            "speed": self.speed,
-            "style": self.style,
+            "speed": adapted.speed if adapted.speed is not None else self.speed,
+            "style": adapted.style if adapted.style is not None else self.style,
         }
 
     def _get_audio_format(self):

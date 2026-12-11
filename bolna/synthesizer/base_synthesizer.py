@@ -5,6 +5,7 @@ import re
 
 from pydub import AudioSegment
 from bolna.helpers.logger_config import configure_logger
+from bolna.helpers.prosody import adapt_for_provider, generate_silence_pcm
 from bolna.helpers.utils import create_ws_data_packet
 
 logger = configure_logger(__name__)
@@ -125,6 +126,45 @@ class BaseSynthesizer:
     def _stamp_mark_id(self, meta_info):
         meta_info["mark_id"] = str(uuid.uuid4())
 
+    def _resolve_speed(self, meta_info, min_speed=0.5, max_speed=2.0):
+        """Return per-segment prosody speed clamped to [min_speed, max_speed], or self.speed."""
+        default_speed = getattr(self, "speed", getattr(self, "pace", 1.0))
+        if isinstance(meta_info, dict):
+            prosody = meta_info.get("prosody")
+            if isinstance(prosody, dict) and prosody.get("speed") is not None:
+                try:
+                    val = float(prosody["speed"])
+                    return max(min_speed, min(max_speed, val))
+                except (TypeError, ValueError):
+                    pass
+        return default_speed
+
+    def _adapt_prosody(self, provider, text, meta_info, model=None):
+        """Layer 2 helper: adapt Layer 1 prosody metadata for a concrete TTS provider."""
+        prosody = meta_info.get("prosody") if isinstance(meta_info, dict) else None
+        default_speed = getattr(self, "speed", getattr(self, "pace", 1.0))
+        adapted = adapt_for_provider(
+            provider=provider,
+            model=model if model is not None else getattr(self, "model", None),
+            text=text,
+            prosody=prosody,
+            default_speed=default_speed if default_speed is not None else 1.0,
+        )
+        if isinstance(meta_info, dict) and adapted.native_pauses_handled:
+            meta_info["native_pauses_handled"] = True
+        return adapted
+
+    def _silence_packet(self, duration_ms, meta_info, sample_rate=8000, audio_format="pcm"):
+        """Build a real silence PCM/mu-law packet with empty text_synthesized."""
+        silence_bytes = generate_silence_pcm(duration_ms, sample_rate=sample_rate, audio_format=audio_format)
+        silence_meta = dict(meta_info or {})
+        silence_meta["format"] = audio_format
+        silence_meta["text"] = ""
+        silence_meta["text_synthesized"] = ""
+        silence_meta["is_silence_pause"] = True
+        self._stamp_mark_id(silence_meta)
+        return create_ws_data_packet(silence_bytes, silence_meta)
+
     # ------------------------------------------------------------------
     # HTTP generate loop (used by HTTP-only synths and dual-mode synths)
     # ------------------------------------------------------------------
@@ -171,27 +211,32 @@ class BaseSynthesizer:
 
     async def _fetch_http_audio(self, text, meta_info=None):
         """Fetch audio via HTTP, with optional caching. Tracks synthesized_characters."""
-        if getattr(self, "caching", False) and hasattr(self, "cache"):
-            cached = self.cache.get(text)
-            if cached:
-                logger.info(f"Cache hit: {text}")
+        prev_meta = getattr(self, "_active_meta_info", None)
+        self._active_meta_info = meta_info
+        try:
+            if getattr(self, "caching", False) and hasattr(self, "cache"):
+                cached = self.cache.get(text)
+                if cached:
+                    logger.info(f"Cache hit: {text}")
+                    if meta_info is not None:
+                        meta_info["is_cached"] = True
+                    return cached
+                logger.info("Not a cache hit")
                 if meta_info is not None:
-                    meta_info["is_cached"] = True
-                return cached
-            logger.info("Not a cache hit")
-            if meta_info is not None:
-                meta_info["is_cached"] = False
-            self.synthesized_characters += len(text)
-            audio = await self._generate_http(text)
-            if audio:
-                # Caching a failed render would repeat it for every later turn with this text.
-                self.cache.set(text, audio)
-            return audio
-        else:
-            if meta_info is not None:
-                meta_info["is_cached"] = False
-            self.synthesized_characters += len(text)
-            return await self._generate_http(text)
+                    meta_info["is_cached"] = False
+                self.synthesized_characters += len(text)
+                audio = await self._generate_http(text)
+                if audio:
+                    # Caching a failed render would repeat it for every later turn with this text.
+                    self.cache.set(text, audio)
+                return audio
+            else:
+                if meta_info is not None:
+                    meta_info["is_cached"] = False
+                self.synthesized_characters += len(text)
+                return await self._generate_http(text)
+        finally:
+            self._active_meta_info = prev_meta
 
     # ------------------------------------------------------------------
     # Text utilities

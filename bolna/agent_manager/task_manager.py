@@ -78,6 +78,14 @@ from bolna.helpers.function_calling_helpers import (
 )
 from bolna.helpers.prompt_transcript import with_prompt_transcript
 from bolna.helpers.conversation_history import ConversationHistory
+from bolna.helpers.prosody import (
+    DeliveryProfile,
+    StreamingProsodyProcessor,
+    URGENCY_SYSTEM_HINT,
+    detect_caller_delivery_mode,
+    generate_silence_pcm,
+    strip_prosody_markup,
+)
 from .base_manager import BaseManager
 from .interruption_manager import InterruptionManager
 from bolna.agent_types import *
@@ -4906,6 +4914,12 @@ class TaskManager(BaseManager):
 
         llm_messages = with_prompt_transcript(messages) if self.prompt_transcript_due() else messages
 
+        prosody_enabled = getattr(self, "enable_prosody", True) and not getattr(self, "turn_based_conversation", False)
+        delivery_profile = detect_caller_delivery_mode(messages) if prosody_enabled else DeliveryProfile()
+        if prosody_enabled and delivery_profile.mode == "brisk":
+            llm_messages = [{"role": "system", "content": URGENCY_SYSTEM_HINT}, *llm_messages]
+        prosody_processor = StreamingProsodyProcessor(profile=delivery_profile) if prosody_enabled else None
+
         try:
             # The transcript goes to the LLM only: `messages` is written back into history below.
             async for llm_message in self.tools["llm_agent"].generate(
@@ -5235,11 +5249,46 @@ class TaskManager(BaseManager):
                             self._stage_assistant_history(meta_info, filler_message)
                             self.conversation_history.sync_interim(messages)
 
-                    await self._handle_llm_output(next_step, text_chunk, should_bypass_synth, meta_info)
+                    if prosody_processor is not None:
+                        segments = prosody_processor.feed(text_chunk, end_of_stream=bool(end_of_llm_stream))
+                        if segments:
+                            for seg_idx, seg in enumerate(segments):
+                                is_last_seg = seg_idx == len(segments) - 1
+                                seg_meta = dict(meta_info)
+                                seg_meta["prosody"] = {
+                                    "speed": seg.speed,
+                                    "pause_before_ms": seg.pause_before_ms,
+                                    "pause_after_ms": seg.pause_after_ms,
+                                    "mode": seg.mode,
+                                }
+                                seg_meta["transcript_text"] = seg.transcript_text
+                                seg_meta["end_of_llm_stream"] = bool(end_of_llm_stream and is_last_seg)
+                                await self._handle_llm_output(next_step, seg.spoken_text, should_bypass_synth, seg_meta)
+                        elif end_of_llm_stream:
+                            eos_meta = dict(meta_info)
+                            eos_meta["end_of_llm_stream"] = True
+                            await self._handle_llm_output(next_step, "", should_bypass_synth, eos_meta)
+                    else:
+                        await self._handle_llm_output(next_step, text_chunk, should_bypass_synth, meta_info)
         except BolnaComponentError:
             raise
         except Exception as e:
             raise LLMError(str(e), provider=self.llm_config.get("provider"), model=self.llm_config.get("model")) from e
+
+        if prosody_processor is not None and self.stream:
+            tail_segments = prosody_processor.feed("", end_of_stream=True)
+            for seg_idx, seg in enumerate(tail_segments):
+                seg_meta = dict(meta_info)
+                seg_meta["prosody"] = {
+                    "speed": seg.speed,
+                    "pause_before_ms": seg.pause_before_ms,
+                    "pause_after_ms": seg.pause_after_ms,
+                    "mode": seg.mode,
+                }
+                seg_meta["transcript_text"] = seg.transcript_text
+                seg_meta["end_of_llm_stream"] = seg_idx == len(tail_segments) - 1
+                await self._handle_llm_output(next_step, seg.spoken_text, should_bypass_synth, seg_meta)
+            llm_response = prosody_processor.clean_transcript
 
         filler_message = compute_function_pre_call_message(
             meta_info.get("detected_language") or self.language, function_tool, function_tool_message
@@ -7062,6 +7111,59 @@ class TaskManager(BaseManager):
     #################################################################
     def __enqueue_synthesized(self, message):
         """Queue one synthesizer message for output, split into output-sized chunks where the transport takes them."""
+        meta_info = message.get("meta_info") or {}
+        if not meta_info.get("is_silence_pause"):
+            transcript_text = meta_info.get("transcript_text")
+            if isinstance(transcript_text, str) and transcript_text:
+                clean_text = strip_prosody_markup(transcript_text)
+                if clean_text:
+                    meta_info["text_synthesized"] = f"{clean_text} "
+            elif isinstance(meta_info.get("text_synthesized"), str) and meta_info["text_synthesized"]:
+                meta_info["text_synthesized"] = strip_prosody_markup(meta_info["text_synthesized"])
+
+        prosody = meta_info.get("prosody") if isinstance(meta_info.get("prosody"), dict) else {}
+        native_pauses = bool(meta_info.get("native_pauses_handled", False))
+        pause_before_ms = 0 if native_pauses else (prosody.get("pause_before_ms", 0) or 0)
+        pause_after_ms = 0 if native_pauses else (prosody.get("pause_after_ms", 0) or 0)
+        sample_rate = getattr(self, "sampling_rate", 8000) or 8000
+        audio_format = meta_info.get("format", "pcm")
+
+        if pause_before_ms > 0 and not meta_info.get("_pause_before_injected"):
+            meta_info["_pause_before_injected"] = True
+            silence_before = generate_silence_pcm(pause_before_ms, sample_rate=sample_rate, audio_format=audio_format)
+            if silence_before:
+                before_meta = copy.deepcopy(meta_info)
+                before_meta["text"] = ""
+                before_meta["text_synthesized"] = ""
+                before_meta["is_silence_pause"] = True
+                before_meta["end_of_synthesizer_stream"] = False
+                before_meta["mark_id"] = str(uuid.uuid4())
+                self._enqueue_audio_packet(create_ws_data_packet(silence_before, before_meta))
+
+        after_eos = False
+        should_inject_after = False
+        if pause_after_ms > 0 and not meta_info.get("_pause_after_injected"):
+            meta_info["_pause_after_injected"] = True
+            should_inject_after = True
+            after_eos = bool(meta_info.get("end_of_synthesizer_stream", False))
+            if after_eos:
+                meta_info["end_of_synthesizer_stream"] = False
+
+        self._enqueue_audio_packet(message)
+
+        if should_inject_after:
+            silence_after = generate_silence_pcm(pause_after_ms, sample_rate=sample_rate, audio_format=audio_format)
+            if silence_after:
+                after_meta = copy.deepcopy(meta_info)
+                after_meta["text"] = ""
+                after_meta["text_synthesized"] = ""
+                after_meta["is_silence_pause"] = True
+                after_meta["is_first_chunk"] = False
+                after_meta["end_of_synthesizer_stream"] = after_eos
+                after_meta["mark_id"] = str(uuid.uuid4())
+                self._enqueue_audio_packet(create_ws_data_packet(silence_after, after_meta))
+
+    def _enqueue_audio_packet(self, message):
         if self.tools["output"].process_in_chunks(self.yield_chunks):
             number_of_chunks = math.ceil(len(message["data"]) / self.output_chunk_size)
             for chunk_idx, chunk in enumerate(
